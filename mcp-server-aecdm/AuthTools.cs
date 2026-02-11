@@ -28,7 +28,7 @@ public static class AuthTools
 		//read client id from env variable
 		Global.ClientId = Environment.GetEnvironmentVariable("CLIENT_ID");
 		Global.CallbackURL = "http://localhost:8080/";
-		Global.Scopes = "data:read";
+		Global.Scopes = "data:read account:read";
 		await redirectToLogin(codeChallenge);
 	}
 
