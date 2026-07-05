@@ -1,4 +1,4 @@
-﻿using ModelContextProtocol.Server;
+using ModelContextProtocol.Server;
 using System.ComponentModel;
 using Newtonsoft.Json.Linq;
 using System.Net;
@@ -12,91 +12,175 @@ namespace mcp_server_aecdm.Tools;
 [McpServerToolType]
 public static class AuthTools
 {
-	private const string BASE_URL = "https://developer.api.autodesk.com/aec/graphql";
+	private const string TOKEN_ENDPOINT = "https://developer.api.autodesk.com/authentication/v2/token";
+	private const string AUTH_ENDPOINT = "https://developer.api.autodesk.com/authentication/v2/authorize";
 
 	[McpServerTool, Description("Get the token from the user")]
 	public static async Task<string> GetToken()
 	{
-		await GenerateAPSToken();
-		return $"Token generated: {Global.AccessToken}";
+		// Ensure CLIENT_ID is loaded
+		Global.ClientId ??= Environment.GetEnvironmentVariable("CLIENT_ID");
+		Global.CallbackURL = "http://localhost:8080/";
+		Global.Scopes = "data:read account:read";
+
+		// --- Strategy 1: Try cached token ---
+		var cached = TokenCache.Load();
+		if (TokenCache.IsValid(cached))
+		{
+			Global.AccessToken = cached!.AccessToken;
+			Global.RefreshToken = cached.RefreshToken;
+			return $"Token loaded from cache (expires {cached.ExpiresAt:u})";
+		}
+
+		// --- Strategy 2: Try refresh token ---
+		if (TokenCache.HasRefreshToken(cached))
+		{
+			var refreshed = await TryRefreshToken(cached!.RefreshToken);
+			if (refreshed)
+			{
+				return $"Token refreshed successfully";
+			}
+		}
+
+		// --- Strategy 3: Fall back to browser PKCE auth ---
+		await BrowserPKCEAuth();
+		return $"Token generated via browser auth";
 	}
-	public static async Task GenerateAPSToken()
+
+	/// <summary>
+	/// Attempt to get a new access token using the refresh token.
+	/// Returns true on success, false if the refresh token is expired/invalid.
+	/// </summary>
+	private static async Task<bool> TryRefreshToken(string refreshToken)
+	{
+		try
+		{
+			var client = new HttpClient();
+			var request = new HttpRequestMessage
+			{
+				Method = HttpMethod.Post,
+				RequestUri = new Uri(TOKEN_ENDPOINT),
+				Content = new FormUrlEncodedContent(new Dictionary<string, string>
+				{
+					{ "client_id", Global.ClientId },
+					{ "grant_type", "refresh_token" },
+					{ "refresh_token", refreshToken },
+					{ "scope", Global.Scopes }
+				}),
+			};
+
+			using var response = await client.SendAsync(request);
+			if (!response.IsSuccessStatusCode)
+				return false;
+
+			string body = await response.Content.ReadAsStringAsync();
+			JObject json = JObject.Parse(body);
+
+			Global.AccessToken = json["access_token"]!.Value<string>()!;
+			Global.RefreshToken = json["refresh_token"]!.Value<string>()!;
+			int expiresIn = json["expires_in"]!.Value<int>();
+
+			TokenCache.Save(Global.AccessToken, Global.RefreshToken, expiresIn);
+			return true;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// Full browser-based PKCE authentication flow. Opens browser, waits for callback,
+	/// exchanges code for tokens, and saves to cache.
+	/// </summary>
+	private static async Task BrowserPKCEAuth()
 	{
 		string codeVerifier = RandomString(64);
 		string codeChallenge = GenerateCodeChallenge(codeVerifier);
 		Global.codeVerifier = codeVerifier;
-		//read client id from env variable
-		Global.ClientId = Environment.GetEnvironmentVariable("CLIENT_ID");
-		Global.CallbackURL = "http://localhost:8080/";
-		Global.Scopes = "data:read";
-		await redirectToLogin(codeChallenge);
-	}
 
-	static async Task redirectToLogin(string codeChallenge)
-	{
-		string[] prefixes =
-		{
-				Global.CallbackURL
-			};
-
+		// Open browser to Autodesk login
 		System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
 		{
-			FileName = $"https://developer.api.autodesk.com/authentication/v2/authorize?response_type=code&client_id={Global.ClientId}&redirect_uri={HttpUtility.UrlEncode(Global.CallbackURL)}&scope={Global.Scopes}&prompt=login&code_challenge={codeChallenge}&code_challenge_method=S256",
+			FileName = $"{AUTH_ENDPOINT}?response_type=code&client_id={Global.ClientId}&redirect_uri={Global.CallbackURL}&scope={Global.Scopes}&prompt=login&code_challenge={codeChallenge}&code_challenge_method=S256",
 			UseShellExecute = true
 		});
 
-		await SimpleListenerExample(prefixes, codeChallenge);
+		// Listen for the OAuth callback
+		await WaitForCallback();
 	}
 
-	// This example requires the System and System.Net namespaces.
-	static async Task SimpleListenerExample(string[] prefixes, string codeChallenge)
+	/// <summary>
+	/// Start a local HTTP listener on the callback URL and wait for the auth code.
+	/// </summary>
+	private static async Task WaitForCallback()
 	{
-		if (!HttpListener.IsSupported)
-		{
-			throw new NotSupportedException("HttpListener is not supported in this context!");
-		}
-		// URI prefixes are required,
-		// for example "http://localhost.com:8080".
-		if (prefixes == null || prefixes.Length == 0)
-			throw new ArgumentException("prefixes");
-
-		// Create a listener.
 		HttpListener listener = new HttpListener();
-		// Add the prefixes.
-		foreach (string s in prefixes)
-		{
-			listener.Prefixes.Add(s);
-		}
+		listener.Prefixes.Add(Global.CallbackURL);
 		listener.Start();
 
-		//Console.WriteLine("Listening...");
-		// Note: The GetContext method blocks while waiting for a request.
 		HttpListenerContext context = listener.GetContext();
 		HttpListenerRequest request = context.Request;
-		// Obtain a response object.
 		HttpListenerResponse response = context.Response;
 
 		try
 		{
-			string authCode = request.Url.Query.ToString().Split('=')[1];
-			await GetPKCEToken(authCode);
+			string authCode = request.Url!.Query.ToString().Split('=')[1];
+			await ExchangeCodeForToken(authCode);
 		}
 		catch (Exception ex)
 		{
-			Console.WriteLine("An error occurred!");
-			Console.WriteLine(ex.Message);
+			Console.Error.WriteLine($"Auth callback error: {ex.Message}");
 		}
 
-		// Construct a response.
 		string responseString = "<HTML><BODY> You can move to the form!</BODY></HTML>";
-		byte[] buffer = System.Text.Encoding.UTF8.GetBytes(responseString);
-		// Get a response stream and write the response to it.
+		byte[] buffer = Encoding.UTF8.GetBytes(responseString);
 		response.ContentLength64 = buffer.Length;
-		System.IO.Stream output = response.OutputStream;
+		Stream output = response.OutputStream;
 		output.Write(buffer, 0, buffer.Length);
-		// You must close the output stream.
 		output.Close();
 		listener.Stop();
+	}
+
+	/// <summary>
+	/// Exchange the authorization code for access + refresh tokens via PKCE,
+	/// then save to cache.
+	/// </summary>
+	private static async Task ExchangeCodeForToken(string authCode)
+	{
+		try
+		{
+			var client = new HttpClient();
+			var request = new HttpRequestMessage
+			{
+				Method = HttpMethod.Post,
+				RequestUri = new Uri(TOKEN_ENDPOINT),
+				Content = new FormUrlEncodedContent(new Dictionary<string, string>
+				{
+					{ "client_id", Global.ClientId },
+					{ "code_verifier", Global.codeVerifier },
+					{ "code", authCode },
+					{ "scope", Global.Scopes },
+					{ "grant_type", "authorization_code" },
+					{ "redirect_uri", Global.CallbackURL }
+				}),
+			};
+
+			using var response = await client.SendAsync(request);
+			response.EnsureSuccessStatusCode();
+			string body = await response.Content.ReadAsStringAsync();
+			JObject json = JObject.Parse(body);
+
+			Global.AccessToken = json["access_token"]!.Value<string>()!;
+			Global.RefreshToken = json["refresh_token"]!.Value<string>()!;
+			int expiresIn = json["expires_in"]!.Value<int>();
+
+			TokenCache.Save(Global.AccessToken, Global.RefreshToken, expiresIn);
+		}
+		catch (Exception ex)
+		{
+			Console.Error.WriteLine($"Token exchange error: {ex.Message}");
+		}
 	}
 
 	static string RandomString(int length)
@@ -104,8 +188,6 @@ public static class AuthTools
 		const string chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 		return new string(Enumerable.Repeat(chars, length)
 				.Select(s => s[Global.random.Next(s.Length)]).ToArray());
-
-		//Note: The use of the Random class makes this unsuitable for anything security related, such as creating passwords or tokens.Use the RNGCryptoServiceProvider class if you need a strong random number generator
 	}
 
 	static string GenerateCodeChallenge(string codeVerifier)
@@ -117,41 +199,5 @@ public static class AuthTools
 		code = Regex.Replace(code, "\\/", "_");
 		code = Regex.Replace(code, "=+$", "");
 		return code;
-	}
-
-	static async Task GetPKCEToken(string authCode)
-	{
-		try
-		{
-			var client = new HttpClient();
-			var request = new HttpRequestMessage
-			{
-				Method = HttpMethod.Post,
-				RequestUri = new Uri("https://developer.api.autodesk.com/authentication/v2/token"),
-				Content = new FormUrlEncodedContent(new Dictionary<string, string>
-					{
-							{ "client_id", Global.ClientId },
-							{ "code_verifier", Global.codeVerifier },
-							{ "code", authCode},
-							{ "scope", Global.Scopes },
-							{ "grant_type", "authorization_code" },
-							{ "redirect_uri", Global.CallbackURL }
-					}),
-			};
-
-			using (var response = await client.SendAsync(request))
-			{
-				response.EnsureSuccessStatusCode();
-				string bodystring = await response.Content.ReadAsStringAsync();
-				JObject bodyjson = JObject.Parse(bodystring);
-				Global.AccessToken = bodyjson["access_token"].Value<string>();
-				Global.RefreshToken = bodyjson["refresh_token"].Value<string>();
-			}
-		}
-		catch (Exception ex)
-		{
-			Console.WriteLine("An error occurred!");
-			Console.WriteLine(ex.Message);
-		}
 	}
 }
