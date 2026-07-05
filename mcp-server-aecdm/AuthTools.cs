@@ -48,6 +48,28 @@ public static class AuthTools
 	}
 
 	/// <summary>
+	/// Ensure Global.AccessToken is usable without user interaction: reuse a valid cached
+	/// token, else exchange the refresh token. Returns false when only a browser re-auth
+	/// (GetToken) can recover. Safe to call mid-query-loop when the API returns 401.
+	/// </summary>
+	public static async Task<bool> EnsureFreshToken()
+	{
+		Global.ClientId ??= Environment.GetEnvironmentVariable("CLIENT_ID");
+		Global.Scopes ??= "data:read account:read";
+
+		var cached = TokenCache.Load();
+		if (TokenCache.IsValid(cached) && cached!.AccessToken != Global.AccessToken)
+		{
+			Global.AccessToken = cached.AccessToken;
+			Global.RefreshToken = cached.RefreshToken;
+			return true;
+		}
+		if (TokenCache.HasRefreshToken(cached))
+			return await TryRefreshToken(cached!.RefreshToken);
+		return false;
+	}
+
+	/// <summary>
 	/// Attempt to get a new access token using the refresh token.
 	/// Returns true on success, false if the refresh token is expired/invalid.
 	/// </summary>
